@@ -1,3 +1,10 @@
+import {
+  cancelWateringSequence,
+  getWateringSchedule,
+  runWateringSchedule,
+  updateWateringSchedule,
+} from "./watering-schedule.js";
+
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store",
@@ -25,7 +32,6 @@ const WEATHER = {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-
     try {
       if (url.pathname === "/api/health" && request.method === "GET") {
         return json({
@@ -36,67 +42,79 @@ export default {
           webhookConfigured: Boolean(env.EMQX_WEBHOOK_TOKEN),
           accessAuthenticated: hasAccessIdentity(request),
           commandProtected: env.REQUIRE_ACCESS !== "true" || hasAccessIdentity(request),
-          build: "2026-09-19-realtime-console-v3.4",
+          build: "2026-11-28-one-minute",
           weatherSource: WEATHER.source,
           weatherLocation: WEATHER.location,
-          ts: Math.floor(Date.now() / 1000),
+          ts: Math.floor(Date.now() / 1000)
         });
       }
-
       if (url.pathname === "/api/status" && request.method === "GET") {
         return await getStatus(env);
       }
-
       if (url.pathname === "/api/watering-events" && request.method === "GET") {
         return await getWateringEvents(url, env);
       }
-
       if (url.pathname === "/api/history" && request.method === "GET") {
         return await getHistory(url, env);
       }
-
       if (url.pathname === "/api/history/delta" && request.method === "GET") {
         return await getHistoryDelta(url, env);
       }
-
       if (url.pathname === "/api/command" && request.method === "POST") {
         return await sendCommand(request, env);
       }
-
+      if (url.pathname === "/api/watering-schedule" && request.method === "GET") {
+        return json({ ok: true, schedule: await getWateringSchedule(env) });
+      }
+      if (url.pathname === "/api/watering-schedule" && request.method === "PUT") {
+        if (env.REQUIRE_ACCESS === "true" && !hasAccessIdentity(request)) {
+          return json({ ok: false, error: "access_required", message: "请先通过 Cloudflare Access 认证。" }, 403);
+        }
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return json({ ok: false, error: "invalid_json" }, 400);
+        }
+        const actor = request.headers.get("Cf-Access-Authenticated-User-Email") || "access-user";
+        const result = await updateWateringSchedule(env, body, actor);
+        return json({ ok: result.status === 200, ...result }, result.status);
+      }
       if (url.pathname === "/ingest/emqx" && request.method === "POST") {
         return await ingestEmqx(request, env);
       }
-
       if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ingest/")) {
         return json({ ok: false, error: "not_found" }, 404);
       }
-
       return new Response("Not found", { status: 404 });
     } catch (error) {
       console.error("request_failed", {
         pathname: url.pathname,
         message: error instanceof Error ? error.message : String(error),
-        stack: error instanceof Error ? error.stack : undefined,
+        stack: error instanceof Error ? error.stack : void 0
       });
       return json({
         ok: false,
         error: "internal_error",
-        message: error instanceof Error ? error.message : String(error),
+        message: error instanceof Error ? error.message : String(error)
       }, 500);
     }
   },
-
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
+    if (event.cron === "* * * * *") {
+      ctx.waitUntil(runWateringSchedule(env, event.scheduledTime).catch((error) => {
+        console.error("scheduled_watering_error", { message: String(error?.message || error) });
+      }));
+    }
+    if (event.cron === "*/15 * * * *") ctx.waitUntil(
       refreshWeather(env).catch((error) => {
         console.error("scheduled_weather_refresh_failed", {
-          message: error instanceof Error ? error.message : String(error),
+          message: error instanceof Error ? error.message : String(error)
         });
       })
     );
-  },
+  }
 };
-
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
 }
@@ -232,18 +250,15 @@ async function getHistory(url, env) {
     weatherRefresh = await refreshWeather(env);
   } catch (error) {
     console.warn("history_weather_refresh_failed", {
-      message: error instanceof Error ? error.message : String(error),
+      message: error instanceof Error ? error.message : String(error)
     });
   }
-
   const days = clampInt(url.searchParams.get("days"), 1, 30, 7);
   const sinceSeconds = Math.floor(Date.now() / 1000) - days * 86400;
   const sinceMillis = sinceSeconds * 1000;
-
-  const soilLimit = clampInt(url.searchParams.get("soilLimit"), 100, 30000, 22000);
-  const weatherLimit = clampInt(url.searchParams.get("weatherLimit"), 100, 15000, 12000);
+  const soilLimit = clampInt(url.searchParams.get("soilLimit"), 100, 3e4, 22e3);
+  const weatherLimit = clampInt(url.searchParams.get("weatherLimit"), 100, 15e3, 12e3);
   const wateringLimit = clampInt(url.searchParams.get("wateringLimit"), 20, 500, 200);
-
   const [soilResult, weatherResult, wateringResult] = await Promise.all([
     env.DB.prepare(
       `SELECT ts, device_id, moisture, raw, sensor_valid, state, pump, auto_mode
@@ -267,9 +282,8 @@ async function getHistory(url, env) {
        WHERE updated_at >= ?1
        ORDER BY updated_at ASC
        LIMIT ?2`
-    ).bind(sinceSeconds, wateringLimit).all(),
+    ).bind(sinceSeconds, wateringLimit).all()
   ]);
-
   return json({
     ok: true,
     days,
@@ -280,25 +294,20 @@ async function getHistory(url, env) {
     weatherMeta: {
       source: WEATHER.source,
       location: WEATHER.location,
-      refresh: weatherRefresh,
-    },
+      refresh: weatherRefresh
+    }
   });
 }
-
 async function getHistoryDelta(url, env) {
   const nowMs = Date.now();
   const sevenDaysAgoMs = nowMs - 7 * 86400 * 1000;
   const rawSince = Number(url.searchParams.get("since") || 0);
-  const sinceMs = Number.isFinite(rawSince)
-    ? Math.max(sevenDaysAgoMs, Math.min(nowMs, Math.floor(rawSince)))
-    : sevenDaysAgoMs;
+  const sinceMs = Number.isFinite(rawSince) ? Math.max(sevenDaysAgoMs, Math.min(nowMs, Math.floor(rawSince))) : sevenDaysAgoMs;
   const sinceSeconds = Math.floor(sinceMs / 1000);
-
-  const soilLimit = clampInt(url.searchParams.get("soilLimit"), 10, 2000, 240);
+  const soilLimit = clampInt(url.searchParams.get("soilLimit"), 10, 2e3, 240);
   const weatherLimit = clampInt(url.searchParams.get("weatherLimit"), 5, 500, 64);
   const wateringLimit = clampInt(url.searchParams.get("wateringLimit"), 5, 100, 40);
   const includeWeather = url.searchParams.get("weather") !== "0";
-
   const [soilResult, weatherResult, wateringResult] = await Promise.all([
     env.DB.prepare(
       `SELECT ts, device_id, moisture, raw, sensor_valid, state, pump, auto_mode
@@ -307,15 +316,13 @@ async function getHistoryDelta(url, env) {
        ORDER BY ts ASC
        LIMIT ?3`
     ).bind("niuniu-main", sinceMs, soilLimit).all(),
-    includeWeather
-      ? env.DB.prepare(
-          `SELECT ts, temperature_c, humidity_pct, location, source
+    includeWeather ? env.DB.prepare(
+      `SELECT ts, temperature_c, humidity_pct, location, source
            FROM weather_history
            WHERE ts > ?1
            ORDER BY ts ASC
            LIMIT ?2`
-        ).bind(sinceMs, weatherLimit).all()
-      : Promise.resolve({ results: [] }),
+    ).bind(sinceMs, weatherLimit).all() : Promise.resolve({ results: [] }),
     env.DB.prepare(
       `SELECT event_id, source, started_at, stopped_at, verified_at,
               planned_seconds, actual_seconds, before_moisture, after_moisture,
@@ -324,22 +331,19 @@ async function getHistoryDelta(url, env) {
        WHERE updated_at > ?1
        ORDER BY updated_at ASC
        LIMIT ?2`
-    ).bind(sinceSeconds, wateringLimit).all(),
+    ).bind(sinceSeconds, wateringLimit).all()
   ]);
-
   return json({
     ok: true,
     since: sinceMs,
     serverNow: nowMs,
     soil: soilResult.results || [],
     weather: weatherResult.results || [],
-    watering: wateringResult.results || [],
+    watering: wateringResult.results || []
   });
 }
-
 async function refreshWeather(env, { force = false } = {}) {
   const now = Date.now();
-
   let latestTs = 0;
   try {
     const latest = await env.DB.prepare(
@@ -349,27 +353,25 @@ async function refreshWeather(env, { force = false } = {}) {
        LIMIT 1`
     ).first();
     latestTs = Number(latest?.ts || 0);
-
     if (!force && latestTs > 0 && now - latestTs < WEATHER.minRefreshMs) {
-      const temperature = Number(latest?.temperature_c);
-      const humidity = Number(latest?.humidity_pct);
-      const vpd = calculateVpd(temperature, humidity);
-      const mqtt = await publishEnvironmentToEmqx(env, {
+      const temperature2 = Number(latest?.temperature_c);
+      const humidity2 = Number(latest?.humidity_pct);
+      const vpd2 = calculateVpd(temperature2, humidity2);
+      const mqtt2 = await publishEnvironmentToEmqx(env, {
         ts: latestTs,
-        temperature,
-        humidity,
-        vpd,
+        temperature: temperature2,
+        humidity: humidity2,
+        vpd: vpd2
       });
-
       return {
         ok: true,
         skipped: true,
         reason: "fresh",
         lastTs: latestTs,
-        temperature,
-        humidity,
-        vpd,
-        mqtt,
+        temperature: temperature2,
+        humidity: humidity2,
+        vpd: vpd2,
+        mqtt: mqtt2
       };
     }
   } catch (error) {
@@ -379,38 +381,31 @@ async function refreshWeather(env, { force = false } = {}) {
       ok: false,
       skipped: true,
       reason: "weather_history_missing",
-      lastTs: 0,
+      lastTs: 0
     };
   }
-
   const endpoint = new URL("https://api.open-meteo.com/v1/forecast");
   endpoint.searchParams.set("latitude", String(WEATHER.latitude));
   endpoint.searchParams.set("longitude", String(WEATHER.longitude));
   endpoint.searchParams.set("current", "temperature_2m,relative_humidity_2m");
   endpoint.searchParams.set("timezone", "Asia/Shanghai");
-
   const response = await fetch(endpoint.toString(), {
     headers: {
       "accept": "application/json",
-      "user-agent": "niuniu-watering-v3/1.0",
-    },
+      "user-agent": "niuniu-watering-v3/1.0"
+    }
   });
-
   if (!response.ok) {
     throw new Error(`Open-Meteo HTTP ${response.status}`);
   }
-
   const payload = await response.json();
   const temperature = Number(payload?.current?.temperature_2m);
   const humidity = Number(payload?.current?.relative_humidity_2m);
-
   if (!Number.isFinite(temperature) || !Number.isFinite(humidity)) {
     throw new Error("Open-Meteo returned invalid current weather");
   }
-
   const vpd = calculateVpd(temperature, humidity);
   const sampleTs = Date.now();
-
   await env.DB.prepare(
     `INSERT INTO weather_history
       (ts, temperature_c, humidity_pct, location, source)
@@ -422,23 +417,20 @@ async function refreshWeather(env, { force = false } = {}) {
     WEATHER.location,
     WEATHER.source
   ).run();
-
   const mqtt = await publishEnvironmentToEmqx(env, {
     ts: sampleTs,
     temperature,
     humidity,
-    vpd,
+    vpd
   });
-
   console.log("weather_sample_stored", {
     ts: sampleTs,
     temperature,
     humidity,
     vpd,
     location: WEATHER.location,
-    mqtt,
+    mqtt
   });
-
   return {
     ok: true,
     skipped: false,
@@ -448,21 +440,17 @@ async function refreshWeather(env, { force = false } = {}) {
     vpd,
     location: WEATHER.location,
     source: WEATHER.source,
-    mqtt,
+    mqtt
   };
 }
-
 function calculateVpd(temperature, humidity) {
   const t = Number(temperature);
   const rh = Number(humidity);
   if (!Number.isFinite(t) || !Number.isFinite(rh)) return null;
-
-  const saturationKpa =
-    0.6108 * Math.exp((17.27 * t) / (t + 237.3));
+  const saturationKpa = 0.6108 * Math.exp(17.27 * t / (t + 237.3));
   const vpd = saturationKpa * (1 - Math.min(100, Math.max(0, rh)) / 100);
   return Math.round(vpd * 100) / 100;
 }
-
 async function publishEnvironmentToEmqx(env, sample) {
   if (!env.EMQX_API_BASE || !env.EMQX_APP_ID || !env.EMQX_APP_SECRET) {
     return { ok: false, skipped: true, reason: "emqx_not_configured" };
@@ -527,45 +515,47 @@ async function sendCommand(request, env) {
     return json({
       ok: false,
       error: "access_required",
-      message: "Remote control is locked until Cloudflare Access is enabled.",
+      message: "Remote control is locked until Cloudflare Access is enabled."
     }, 403);
   }
-
   let body;
   try {
     body = await request.json();
   } catch {
     return json({ ok: false, error: "invalid_json" }, 400);
   }
-
   const command = String(body?.command || "").trim();
   if (!COMMANDS.has(command)) {
     return json({ ok: false, error: "invalid_command" }, 400);
   }
-
   if (!env.EMQX_API_BASE || !env.EMQX_APP_ID || !env.EMQX_APP_SECRET) {
     return json({ ok: false, error: "emqx_not_configured" }, 503);
   }
-
+  if (command !== "status") {
+    try {
+      await cancelWateringSequence(env, command === "stop" ? "manual_stop" : "manual_override");
+    } catch (error) {
+      if (command !== "stop") throw error;
+      console.error("cancel_schedule_before_stop_failed", { message: String(error?.message || error) });
+    }
+  }
   const auth = btoa(`${env.EMQX_APP_ID}:${env.EMQX_APP_SECRET}`);
   const response = await fetch(`${env.EMQX_API_BASE.replace(/\/$/, "")}/publish`, {
     method: "POST",
     headers: {
       "authorization": `Basic ${auth}`,
-      "content-type": "application/json",
+      "content-type": "application/json"
     },
     body: JSON.stringify({
       topic: "niuniu/command",
       qos: 0,
       retain: false,
       payload: command,
-      payload_encoding: "plain",
-    }),
+      payload_encoding: "plain"
+    })
   });
-
   const responseText = await response.text();
   const actor = request.headers.get("Cf-Access-Authenticated-User-Email") || "access-user";
-
   try {
     await env.DB.prepare(
       `INSERT INTO command_audit
@@ -577,34 +567,32 @@ async function sendCommand(request, env) {
       actor,
       accessAuthenticated ? 1 : 0,
       response.status,
-      responseText.slice(0, 2000)
+      responseText.slice(0, 2e3)
     ).run();
   } catch (error) {
     if (!isMissingTableError(error, "command_audit")) throw error;
     console.warn("command_audit_missing_skip_audit");
   }
-
   let emqxBody;
-  try { emqxBody = JSON.parse(responseText); }
-  catch { emqxBody = responseText; }
-
+  try {
+    emqxBody = JSON.parse(responseText);
+  } catch {
+    emqxBody = responseText;
+  }
   if (response.status === 202) {
     return json({
       ok: false,
       acceptedByBroker: true,
       subscriberOnline: false,
       command,
-      emqx: emqxBody,
+      emqx: emqxBody
     }, 409);
   }
-
   if (!response.ok) {
     return json({ ok: false, error: "emqx_publish_failed", command, emqx: emqxBody }, 502);
   }
-
   return json({ ok: true, command, emqx: emqxBody });
 }
-
 async function ingestEmqx(request, env) {
   if (!env.EMQX_WEBHOOK_TOKEN) {
     return json({ ok: false, error: "webhook_not_configured" }, 503);
@@ -669,13 +657,8 @@ function extractMqttPayload(envelope) {
 }
 
 function looksLikeStatus(payload) {
-  return (
-    Object.prototype.hasOwnProperty.call(payload, "state") &&
-    Object.prototype.hasOwnProperty.call(payload, "online") &&
-    !Object.prototype.hasOwnProperty.call(payload, "phase")
-  );
+  return Object.prototype.hasOwnProperty.call(payload, "state") && Object.prototype.hasOwnProperty.call(payload, "online") && !Object.prototype.hasOwnProperty.call(payload, "phase");
 }
-
 async function upsertDeviceState(payload, env) {
   const now = normalizeTimestamp(payload.timestamp) || Math.floor(Date.now() / 1000);
   const deviceId = String(payload.deviceId || "niuniu-main");

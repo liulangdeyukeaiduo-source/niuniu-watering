@@ -23,8 +23,14 @@
 - `GET /api/status`
 - `GET /api/history?days=7`
 - `GET /api/watering-events?days=7`
+- `GET /api/watering-schedule`
+- `PUT /api/watering-schedule`
 - `POST /api/command`
 - `POST /ingest/emqx`
+
+## Evening watering
+
+The Worker checks the schedule every minute. The production schedule runs at 00:00 Asia/Shanghai, using one 60-second firmware watering cycle. The dashboard stores the enabled state and start time in D1. The separate 15-minute trigger refreshes weather data.
 
 ## D1
 

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">妞妞的小花园</title>
+  <rect width="512" height="512" fill="#1e3932"/>
+  <circle cx="256" cy="256" r="198" fill="#254b3f"/>
+
+  <!-- The artwork stays inside the maskable-icon safe circle. iOS supplies its own corner mask. -->
+  <path d="M253 331C248 289 237 254 236 205" fill="none" stroke="#a2c991" stroke-width="16" stroke-linecap="round"/>
+  <path d="M244 297C196 302 166 278 164 242C206 238 236 257 244 297Z" fill="#8fbc83"/>
+  <path d="M244 277C247 236 277 214 316 220C310 257 285 278 244 277Z" fill="#b7d49c"/>
+
+  <g fill="#fff1d6">
+    <circle cx="236" cy="121" r="34"/>
+    <circle cx="285" cy="155" r="34"/>
+    <circle cx="266" cy="210" r="34"/>
+    <circle cx="206" cy="210" r="34"/>
+    <circle cx="187" cy="155" r="34"/>
+  </g>
+  <circle cx="236" cy="171" r="35" fill="#dfb45f"/>
+  <circle cx="226" cy="161" r="8" fill="#f1d48c"/>
+
+  <path d="M371 102C355 124 334 146 334 168C334 190 350 207 371 207C393 207 409 190 409 168C409 146 388 124 371 102Z" fill="#b4dfd7"/>
+  <path d="M349 169C349 181 357 190 369 191" fill="none" stroke="#e6f6eb" stroke-width="7" stroke-linecap="round"/>
+
+  <path d="M155 334H357L339 422C337 432 332 438 320 438H192C180 438 175 432 173 422Z" fill="#d6966d"/>
+  <path d="M321 334H357L339 422C337 432 332 438 320 438H296C309 414 317 376 321 334Z" fill="#c5815c"/>
+  <rect x="144" y="312" width="224" height="44" rx="14" fill="#edb78b"/>
+  <path d="M188 375L194 405" fill="none" stroke="#eeb58a" stroke-width="9" stroke-linecap="round"/>
+</svg>

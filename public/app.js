@@ -5,6 +5,9 @@ const ui = {
   device: $("device"), state: $("state"), daily: $("daily"), auto: $("auto"),
   controlHint: $("controlHint"), message: $("message"), meta: $("meta"),
   waterBtn: $("waterBtn"), stopBtn: $("stopBtn"), autoBtn: $("autoBtn"), statusBtn: $("statusBtn"), resetBtn: $("resetBtn"), refreshBtn: $("refreshBtn"),
+  scheduleToggle: $("scheduleToggle"), scheduleToggleText: $("scheduleToggleText"), scheduleSummary: $("scheduleSummary"),
+  scheduleForm: $("scheduleForm"), scheduleTime: $("scheduleTime"), scheduleSave: $("scheduleSave"),
+  scheduleHint: $("scheduleHint"), scheduleLastRun: $("scheduleLastRun"),
   eventList: $("eventList"), eventCount: $("eventCount"),
   trendBox: $("trendBox"), trendSvg: $("trendSvg"), trendTooltip: $("trendTooltip"),
   trendEmpty: $("trendEmpty"), trendMeta: $("trendMeta"), trendRefreshBtn: $("trendRefreshBtn"),
@@ -22,6 +25,11 @@ let health = null;
 let status = null;
 let history = { soil: [], weather: [], watering: [], weatherMeta: null };
 let busy = false;
+let wateringSchedule = null;
+let scheduleBusy = false;
+let scheduleLoadFailed = false;
+let scheduleLoading = false;
+let scheduleTimeDirty = false;
 let trendHours = 168;
 let trendViewHours = 168;
 let trendEndOffsetHours = 0;
@@ -36,6 +44,7 @@ let latestStatusResult = null;
 let lastStatusReceivedAt = 0;
 let lastRenderedMoisture = null;
 let statusRequestInFlight = false;
+let statusLoadFailed = false;
 let deltaRequestInFlight = false;
 let lastWeatherDeltaAt = 0;
 const TREND_SERIES_KEYS = ["soil","humidity","temp","vpd","watering"];
@@ -96,12 +105,16 @@ async function loadStatus(){
   statusRequestInFlight = true;
   try{
     const result = await api("/api/status");
+    statusLoadFailed = false;
     latestStatusResult = result;
     lastStatusReceivedAt = Date.now();
     status = result.data;
     renderStatus(result);
   }catch(error){
+    statusLoadFailed = true;
     document.body.classList.remove("watering-active");
+    renderHardwareStatus(null, null);
+    ui.hardwareLiveBadge.textContent = "状态未知";
     ui.device.textContent = "异常";
     ui.heroHint.textContent = "状态读取失败";
     if(ui.liveStrip){
@@ -133,7 +146,7 @@ function renderStatus(result){
   document.body.classList.toggle("watering-active", wateringNow);
 
   updateMoistureDisplay(d);
-  ui.device.textContent = d.online ? "在线" : "离线";
+  ui.device.textContent = result.stale ? "数据过期" : d.online ? "在线" : "离线";
   ui.state.textContent = stateText(d.state);
   ui.daily.textContent = `${d.daily ?? "--"}/${d.maxDaily ?? 3}`;
   ui.auto.textContent = d.auto ? "开启" : "关闭";
@@ -191,6 +204,7 @@ function renderRealtimeTick(){
   if(!ui.liveStrip) return;
 
   const d = status;
+  if(statusLoadFailed) return;
   if(d) renderHardwareStatus(d, latestStatusResult);
   if(!d){
     ui.liveStrip.className = "live-strip syncing";
@@ -368,11 +382,11 @@ function renderHardwareStatus(d, result = latestStatusResult){
 
   if(ui.hardwareLiveBadge){
     ui.hardwareLiveBadge.className = `hardware-live-badge ${online ? "online" : "offline"}`;
-    ui.hardwareLiveBadge.textContent = online ? "实时同步" : "设备离线";
+    ui.hardwareLiveBadge.textContent = online ? "实时同步" : !d ? "状态未知" : "设备离线";
   }
 
   if(!d || !online){
-    setHardwareState(ui.hwEsp32, "离线", "error");
+    setHardwareState(ui.hwEsp32, d ? "离线" : "无法确认", "error");
     setHardwareState(ui.hwSensor, "无法确认", "error");
     setHardwareState(ui.hwMosfet, "无法确认", "error");
     setHardwareState(ui.hwPump, "无法确认", "error");
@@ -434,6 +448,111 @@ function updateControls(){
   ui.autoBtn.disabled = !permitted || !deviceUsable;
   ui.statusBtn.disabled = !permitted;
   ui.resetBtn.disabled = !permitted || !deviceUsable || blocking;
+  updateScheduleControls();
+}
+
+function updateScheduleControls(){
+  const permitted = Boolean(health?.commandProtected) && Boolean(wateringSchedule) && !scheduleLoadFailed && !scheduleBusy;
+  ui.scheduleToggle.disabled = !permitted;
+  ui.scheduleTime.disabled = !permitted;
+  ui.scheduleSave.disabled = !permitted || !scheduleTimeDirty;
+}
+
+function renderSchedule(){
+  const s = wateringSchedule;
+  if(!s) return;
+  ui.scheduleToggle.setAttribute("aria-checked", String(s.enabled));
+  ui.scheduleToggleText.textContent = s.enabled ? "已开启" : "已关闭";
+  ui.scheduleSummary.textContent = `每天 ${s.time} · ${s.cycleSeconds / 60} 分钟 × ${s.repetitions} 次 · 北京时间`;
+  if(!scheduleTimeDirty) ui.scheduleTime.value = s.time;
+  ui.scheduleHint.className = "schedule-hint";
+  if(!health?.commandProtected){
+    ui.scheduleHint.textContent = "请先通过 Cloudflare Access 认证后修改设置。";
+  }else if(!s.enabled){
+    ui.scheduleHint.textContent = "定时已关闭，不会发送定时浇水指令。";
+  }else if(s.lastRun?.status === "running"){
+    ui.scheduleHint.textContent = "本轮定时正在执行，设备确认每次结束后再继续。关闭开关可取消剩余次数。";
+  }else{
+    const next = s.nextRunAt ? new Date(s.nextRunAt * 1000).toLocaleString("zh-CN", {
+      timeZone:"Asia/Shanghai", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false,
+    }) : "--";
+    ui.scheduleHint.textContent = `下次计划：${next}（北京时间）。设备离线或故障时停止本轮，不补发浇水指令。`;
+  }
+  ui.scheduleLastRun.textContent = scheduleRunText(s.lastRun);
+  updateScheduleControls();
+}
+
+function scheduleRunText(run){
+  if(!run) return "尚无定时执行记录";
+  const reasons = {
+    device_offline:"设备离线", test_mode:"设备处于测试模式", sensor_fault:"传感器故障",
+    device_busy:"设备正在浇水或渗透", device_locked:"设备闭锁", invalid_device_status:"设备状态不完整",
+    emqx_not_configured:"控制通道未配置", settings_changed:"设置已更改", subscriber_offline:"设备未连接消息服务",
+    emqx_publish_failed:"指令发送失败", dispatch_uncertain:"发送结果不确定，当天不再重试",
+    batch_timeout:"本轮等待超时", command_unconfirmed:"设备未确认控制指令", watering_unconfirmed:"设备未确认本次浇水完成",
+    unexpected_watering:"检测到其他浇水动作", watering_failed:"设备浇水异常", watering_interrupted:"本次浇水被中断",
+    counter_reset_limit:"设备计数异常", manual_stop:"已手动停止", manual_override:"已切换至手动控制",
+    invalid_sequence:"任务状态异常",
+  };
+  const p = run.progress;
+  const label = ({running:"执行中",completed:"已完成",cancelled:"已取消",skipped:"已跳过",failed:"已停止",claimed:"准备执行"})[run.status] || "等待确认";
+  const parts = [`最近一次：${run.local_date}`, label];
+  if(p){
+    parts.push(`完成 ${p.completedCount} 次 · 确认累计 ${p.actualSeconds} 秒`);
+    if(run.status === "running") parts.push(({water:"等待浇水及渗透复测",reset_daily:"等待设备计数复位",auto_off:"等待暂停土壤自动模式",auto_on:"等待恢复土壤自动模式"})[p.pendingCommand] || "等待下一次");
+    if(p.resetCount) parts.push(`已复位设备计数 ${p.resetCount} 次`);
+    if(p.autoPaused && !p.autoRestored && run.status !== "running") parts.push("土壤自动模式未自动恢复，请检查");
+  }
+  if(run.reason) parts.push(reasons[run.reason] || run.reason);
+  return parts.join(" · ");
+}
+
+async function loadSchedule(){
+  if(scheduleBusy || scheduleLoading) return;
+  scheduleLoading = true;
+  try{
+    const result = await api("/api/watering-schedule");
+    // A pending read must never overwrite a newer save.
+    if(scheduleBusy || (wateringSchedule && result.schedule.version < wateringSchedule.version)) return;
+    wateringSchedule = result.schedule;
+    scheduleLoadFailed = false;
+    renderSchedule();
+  }catch(error){
+    if(scheduleBusy) return;
+    scheduleLoadFailed = true;
+    ui.scheduleHint.textContent = "定时设置读取失败，点击刷新重试。";
+    ui.scheduleHint.className = "schedule-hint err";
+    updateScheduleControls();
+  }finally{
+    scheduleLoading = false;
+  }
+}
+
+async function saveSchedule(changes){
+  if(scheduleBusy || !wateringSchedule) return;
+  scheduleBusy = true;
+  updateScheduleControls();
+  ui.scheduleHint.textContent = "正在保存定时设置…";
+  try{
+    const result = await api("/api/watering-schedule", {
+      method:"PUT", headers:{"content-type":"application/json"},
+      body:JSON.stringify({enabled:wateringSchedule.enabled, time:wateringSchedule.time,
+        version:wateringSchedule.version, ...changes}),
+    });
+    wateringSchedule = result.schedule;
+    if(Object.prototype.hasOwnProperty.call(changes,"time")) scheduleTimeDirty = false;
+    renderSchedule();
+  }catch(error){
+    if(error.status === 409){
+      // Refresh the saved state without discarding the user's time draft.
+      try{ wateringSchedule = (await api("/api/watering-schedule")).schedule; renderSchedule(); }catch{}
+    }
+    ui.scheduleHint.textContent = `保存失败：${error.message}`;
+    ui.scheduleHint.className = "schedule-hint err";
+  }finally{
+    scheduleBusy = false;
+    updateScheduleControls();
+  }
 }
 
 async function loadEvents(){
@@ -1062,7 +1181,7 @@ async function sendCommand(command){
     });
     setMessage(`命令已发送：${command}`, "ok");
     await new Promise(r=>setTimeout(r,700));
-    await Promise.all([loadStatus(), loadEvents()]);
+    await Promise.all([loadStatus(), loadEvents(), loadSchedule()]);
     if(command === "water" || command === "stop"){
       setTimeout(loadHistoryDelta, 1500);
     }
@@ -1092,6 +1211,15 @@ ui.statusBtn.addEventListener("click",()=>sendCommand("status"));
 ui.resetBtn.addEventListener("click",()=>{ if(confirm("确认将今日浇水次数复位为 0/3 吗？\n\n水泵运行或渗透复测期间不能复位。")) sendCommand("reset_daily"); });
 ui.refreshBtn.addEventListener("click",refreshAll);
 ui.trendRefreshBtn.addEventListener("click",loadHistory);
+ui.scheduleToggle.addEventListener("click",()=>saveSchedule({enabled:!wateringSchedule.enabled}));
+ui.scheduleTime.addEventListener("input",()=>{
+  scheduleTimeDirty = ui.scheduleTime.value !== wateringSchedule?.time;
+  updateScheduleControls();
+});
+ui.scheduleForm.addEventListener("submit",(event)=>{
+  event.preventDefault();
+  if(ui.scheduleForm.reportValidity()) saveSchedule({time:ui.scheduleTime.value});
+});
 
 function setupTrendLegend(){
   document.querySelectorAll(".legend > span").forEach((item,index)=>{
@@ -1131,7 +1259,10 @@ document.querySelectorAll(".range-btn").forEach(btn=>{
     trendHours = Number(btn.dataset.hours || 168);
     trendViewHours = trendHours;
     trendEndOffsetHours = 0;
-    document.querySelectorAll(".range-btn").forEach(x=>x.classList.toggle("active",x===btn));
+    document.querySelectorAll(".range-btn").forEach(x=>{
+      x.classList.toggle("active",x===btn);
+      x.setAttribute("aria-pressed", String(x===btn));
+    });
     renderTrend();
   });
 });
@@ -1382,7 +1513,7 @@ window.addEventListener("resize",()=>{
 
 async function refreshAll(){
   await loadHealth();
-  await Promise.all([loadStatus(), loadEvents()]);
+  await Promise.all([loadStatus(), loadEvents(), loadSchedule()]);
   updateControls();
 }
 
@@ -1422,7 +1553,7 @@ function startPolling(){
 
   renderRealtimeTick();
   localTicker = setInterval(renderRealtimeTick, 1000);
-  deltaTimer = setInterval(loadHistoryDelta, 30000);
+  deltaTimer = setInterval(()=>{ loadHistoryDelta(); loadSchedule(); }, 30000);
   scheduleStatusPoll(statusPollDelay());
 }
 
