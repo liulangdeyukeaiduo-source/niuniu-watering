@@ -82,3 +82,13 @@ The dashboard is designed to stay within the D1 free-tier read budget:
 - Browser polling pauses while the tab is hidden.
 - Status polling is 15 seconds; watering-event polling is 5 minutes, with immediate refresh after a command.
 - Timestamp indexes are provided in migration `0002_query_indexes.sql` for production application after quota reset/approval.
+
+## 冬季定时浇水（2026-12-12）
+
+每天按控制台保存的北京时间浇水一次，目标 30 秒。开关和开始时间保存在 D1，关闭网页后仍然运行。当天不会重复启动，达到设备每日上限时跳过。手动浇水和土壤自动模式独立于定时计划。
+
+现有 ESP32 的 `water` 指令固定运行 60 秒。云端从发送启动指令时开始计时，30 秒时发 `stop`，2 秒后仍未确认停泵则再发一次停止指令。即使启动响应丢失或中途关闭计划也会尝试停泵。网络延迟会影响实际时长，断网或云端中断时仍由固件在约 60 秒停泵。
+
+停泵后设备等待 90 秒渗透复测。只有定时任务发过停止指令、设备确认开关泵、报告时长在 28–32 秒内、复测结果为 `VERIFIED/MANUAL_STOP` 且恢复空闲，才记为完成。超时或提前停止不补浇。正常完成时恢复原先开启的土壤自动模式。
+
+运行 `npm test` 可在 Node.js 22.13+ 上用内存 SQLite 和模拟设备验证，不会启动真实水泵。

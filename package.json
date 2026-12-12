@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "test": "node --test test/*.test.js",
     "deploy": "wrangler deploy",
     "db:migrate:remote": "wrangler d1 migrations apply niuniu-watering-history --remote"
   },

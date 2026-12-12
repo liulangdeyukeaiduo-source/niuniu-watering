@@ -42,7 +42,7 @@ export default {
           webhookConfigured: Boolean(env.EMQX_WEBHOOK_TOKEN),
           accessAuthenticated: hasAccessIdentity(request),
           commandProtected: env.REQUIRE_ACCESS !== "true" || hasAccessIdentity(request),
-          build: "2026-11-28-one-minute",
+          build: "2026-12-12-winter-30s",
           weatherSource: WEATHER.source,
           weatherLocation: WEATHER.location,
           ts: Math.floor(Date.now() / 1000)
@@ -102,9 +102,9 @@ export default {
   },
   async scheduled(event, env, ctx) {
     if (event.cron === "* * * * *") {
-      ctx.waitUntil(runWateringSchedule(env, event.scheduledTime).catch((error) => {
-        console.error("scheduled_watering_error", { message: String(error?.message || error) });
-      }));
+      // Keep the cron handler alive through the timed stop, including its retry.
+      await runWateringSchedule(env, event.scheduledTime);
+      return;
     }
     if (event.cron === "*/15 * * * *") ctx.waitUntil(
       refreshWeather(env).catch((error) => {

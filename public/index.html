@@ -65,7 +65,7 @@
         <div class="section-head">
           <div>
             <div id="scheduleTitle" class="schedule-title">晚间定时浇水</div>
-            <div id="scheduleSummary" class="section-sub">每天 1 分钟 × 3 次 · 北京时间</div>
+            <div id="scheduleSummary" class="section-sub">每天 30 秒 × 1 次 · 北京时间</div>
           </div>
           <button id="scheduleToggle" class="schedule-toggle" type="button" role="switch"
             aria-checked="false" aria-label="晚间定时浇水" aria-describedby="scheduleHint" disabled>
@@ -79,9 +79,9 @@
         </form>
         <div id="scheduleHint" class="schedule-hint" role="status" aria-live="polite">正在读取定时设置…</div>
         <div id="scheduleLastRun" class="schedule-last-run"></div>
-        <p class="schedule-note">定时任务在云端运行，关闭网页后仍会按计划浇水。水泵停止后，设备会等待渗透并复测。</p>
-        <p class="schedule-note">原固件上限为每日 3 次，本任务会按需复位设备计数；累计次数以浇水记录为准。执行时暂停土壤自动模式，正常完成后恢复；中断时保持暂停。</p>
-        <p class="schedule-note">关闭开关或修改时间会取消剩余次数；“立即停止”可同时停止当前浇水。其他手动控制也会取消本轮定时。</p>
+        <p class="schedule-note">云端每天定时浇水一次，约 30 秒后停泵。停泵后等待 90 秒复测，期间不浇水。关闭网页仍可运行。</p>
+        <p class="schedule-note">如果设备没收到停泵指令，会按固件计时约 60 秒后停泵。实际时长以设备记录为准。</p>
+        <p class="schedule-note">要提前停泵，请点“立即停止”。土壤自动模式独立运行，定时浇水期间暂停，正常完成后恢复。</p>
       </div>
     </section>
 
@@ -209,6 +209,6 @@
 
   </main>
 
-  <script type="module" src="/app.js?v=one-minute-schedule-v1"></script>
+  <script type="module" src="/app.js?v=winter-30s-v1"></script>
 </body>
 </html>

@@ -200,6 +200,13 @@ function currentStatusAgeSeconds(){
   return base + elapsed;
 }
 
+function pumpCountdown(d){
+  const run = wateringSchedule?.lastRun;
+  const scheduled = run?.status === "running" && run.progress?.pendingCommand === "water";
+  const remaining = Number(d.countdown || 0);
+  return scheduled ? Math.max(0, remaining - (60 - wateringSchedule.cycleSeconds)) : remaining;
+}
+
 function renderRealtimeTick(){
   if(!ui.liveStrip) return;
 
@@ -228,10 +235,11 @@ function renderRealtimeTick(){
   }
 
   if(d.state === "pumping"){
-    const remaining = Math.max(0, Number(d.countdown || 0) - age);
+    const remaining = Math.max(0, pumpCountdown(d) - age);
     ui.liveStrip.className = "live-strip watering";
-    ui.liveStrip.textContent = `正在浇水 · 剩余约 ${remaining}s · 今日 ${daily}/${maxDaily}`;
-    ui.heroHint.textContent = `💧 水泵运行中 · ${remaining}s`;
+    const estimate = remaining > 0 ? `剩余约 ${remaining}s` : "等待停泵确认";
+    ui.liveStrip.textContent = `正在浇水 · ${estimate} · 今日 ${daily}/${maxDaily}`;
+    ui.heroHint.textContent = `💧 水泵运行中 · ${estimate}`;
     return;
   }
 
@@ -371,7 +379,7 @@ function renderHardwareStatus(d, result = latestStatusResult){
   if(scene) scene.dataset.mode = mode;
   scheduleHardwareLinks();
   if(stage){
-    const countdown = Number(driving ? d?.countdown : d?.intervalRemaining);
+    const countdown = Number(driving ? pumpCountdown(d) : d?.intervalRemaining);
     const remaining = Number.isFinite(countdown) ? Math.max(0, Math.ceil(countdown - age)) : null;
     stage.textContent = !d ? "暂无设备数据 · 等待同步" : !online ? "设备离线或数据过期 · 运行状态无法确认" : fault ? "控制系统报告故障 · 请检查设备" : driving
       ? `浇水指令执行中 · ${remaining > 0 ? `预计剩余 ${remaining} 秒` : "等待设备确认结束"}`
@@ -463,7 +471,7 @@ function renderSchedule(){
   if(!s) return;
   ui.scheduleToggle.setAttribute("aria-checked", String(s.enabled));
   ui.scheduleToggleText.textContent = s.enabled ? "已开启" : "已关闭";
-  ui.scheduleSummary.textContent = `每天 ${s.time} · ${s.cycleSeconds / 60} 分钟 × ${s.repetitions} 次 · 北京时间`;
+  ui.scheduleSummary.textContent = `每天 ${s.time} · ${s.cycleSeconds} 秒 × ${s.repetitions} 次 · 北京时间`;
   if(!scheduleTimeDirty) ui.scheduleTime.value = s.time;
   ui.scheduleHint.className = "schedule-hint";
   if(!health?.commandProtected){
@@ -471,7 +479,7 @@ function renderSchedule(){
   }else if(!s.enabled){
     ui.scheduleHint.textContent = "定时已关闭，不会发送定时浇水指令。";
   }else if(s.lastRun?.status === "running"){
-    ui.scheduleHint.textContent = "本轮定时正在执行，设备确认每次结束后再继续。关闭开关可取消剩余次数。";
+    ui.scheduleHint.textContent = "定时浇水执行中，停泵后等待 90 秒渗透复测。";
   }else{
     const next = s.nextRunAt ? new Date(s.nextRunAt * 1000).toLocaleString("zh-CN", {
       timeZone:"Asia/Shanghai", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false,
@@ -492,7 +500,7 @@ function scheduleRunText(run){
     batch_timeout:"本轮等待超时", command_unconfirmed:"设备未确认控制指令", watering_unconfirmed:"设备未确认本次浇水完成",
     unexpected_watering:"检测到其他浇水动作", watering_failed:"设备浇水异常", watering_interrupted:"本次浇水被中断",
     counter_reset_limit:"设备计数异常", manual_stop:"已手动停止", manual_override:"已切换至手动控制",
-    invalid_sequence:"任务状态异常",
+    invalid_sequence:"任务状态异常", daily_limit:"已达到设备每日上限", watering_overrun:"浇水超过计划时长，请检查网络和设备",
   };
   const p = run.progress;
   const label = ({running:"执行中",completed:"已完成",cancelled:"已取消",skipped:"已跳过",failed:"已停止",claimed:"准备执行"})[run.status] || "等待确认";

@@ -1,7 +1,8 @@
 const SCHEDULE_ID = "evening";
 const DEVICE_ID = "niuniu-main";
 const CYCLES = 1;
-const CYCLE_SECONDS = 60;
+const CYCLE_SECONDS = 30;
+const FIRMWARE_SECONDS = 60;
 const UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 const MAX_TRIGGER_DELAY_MS = 120_000;
 const MAX_BATCH_SECONDS = 40 * 60;
@@ -180,29 +181,61 @@ async function stillActive(env, sequence, state) {
        AND s.cancelled = 0 AND r.status = 'running' AND w.enabled = 1 AND w.version = ?4`
   ).bind(SCHEDULE_ID, sequence.local_date, sequence.lease_token, state.scheduleVersion).first();
 }
+async function publish(env, command) {
+  return fetch(`${env.EMQX_API_BASE.replace(/\/$/, "")}/publish`, {
+    method: "POST",
+    headers: { authorization: `Basic ${btoa(`${env.EMQX_APP_ID}:${env.EMQX_APP_SECRET}`)}`, "content-type": "application/json" },
+    signal: AbortSignal.timeout(command === "stop" ? 3000 : 10000),
+    body: JSON.stringify({ topic: "niuniu/command", qos: 0, retain: false, payload: command, payload_encoding: "plain" }),
+  });
+}
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// The ESP32 only accepts a fixed 60s start and an independent stop. Keep the
+// stop in this cron invocation, even if settings change or the start reply is lost.
+async function stopScheduledPump(env, pending, deadline) {
+  await wait(Math.max(0, deadline - Date.now()));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) {
+      await wait(2000);
+      const device = await readDevice(env).catch(() => null);
+      if (device?.ts >= pending.stopRequestedAt && device.pump === 0 && device.state !== "pumping") return;
+      if (Date.now() >= deadline + 15000) return;
+    }
+    pending.stopRequestedAt = Math.floor(Date.now() / 1000);
+    try {
+      const response = await publish(env, "stop");
+      if (!response.ok || response.status === 202) console.warn("scheduled_stop_rejected", response.status);
+    } catch {
+      console.warn("scheduled_stop_uncertain");
+    }
+  }
+}
+
 async function dispatch(env, sequence, state, device, command, nowSeconds) {
-  if (!await stillActive(env, sequence, state)) return finishRun(env, sequence.local_date, "cancelled", "settings_changed");
+  if (!(await stillActive(env, sequence, state))) return finishRun(env, sequence.local_date, "cancelled", "settings_changed");
   if (command === "water") state.issued++;
   if (command === "auto_off") state.autoPaused = true;
   state.pending = { command, at: nowSeconds, beforeTs: device.ts, eventId: null };
   state.phase = command === "water" ? "await_watering" : "await_ack";
+  // Persist BEFORE publishing. A retry/restarted Worker waits for telemetry and never republishes.
   await persistState(env, sequence, state);
-  if (!await stillActive(env, sequence, state)) return { status: "cancelled", reason: "settings_changed" };
+  if (!(await stillActive(env, sequence, state))) return { status: "cancelled", reason: "settings_changed" };
+  const deadline = Date.now() + CYCLE_SECONDS * 1000;
+  let response;
   try {
-    const response = await fetch(`${env.EMQX_API_BASE.replace(/\/$/, "")}/publish`, {
-      method: "POST",
-      headers: { authorization: `Basic ${btoa(`${env.EMQX_APP_ID}:${env.EMQX_APP_SECRET}`)}`, "content-type": "application/json" },
-      signal: AbortSignal.timeout(10_000),
-      body: JSON.stringify({ topic: "niuniu/command", qos: 0, retain: false, payload: command, payload_encoding: "plain" })
-    });
-    if (response.status === 202) return finishRun(env, sequence.local_date, "failed", "subscriber_offline", 202);
-    if (!response.ok) return finishRun(env, sequence.local_date, "failed", "emqx_publish_failed", response.status);
-    return { status: "running", command, completedCount: state.completed };
+    response = await publish(env, command);
   } catch (error) {
     console.error("scheduled_watering_failed", { message: String(error?.message || error) });
-    return finishRun(env, sequence.local_date, "failed", "dispatch_uncertain");
   }
+  if (response?.status === 202) return finishRun(env, sequence.local_date, "failed", "subscriber_offline", 202);
+  if (command === "water") await stopScheduledPump(env, state.pending, deadline);
+  if (!response) return finishRun(env, sequence.local_date, "failed", "dispatch_uncertain");
+  if (!response.ok) return finishRun(env, sequence.local_date, "failed", "emqx_publish_failed", response.status);
+  return { status: "running", command, completedCount: state.completed };
 }
+
 async function advanceSequence(env, sequence, nowSeconds) {
   const token = crypto.randomUUID();
   const lease = await env.DB.prepare(
@@ -259,15 +292,22 @@ async function advanceSequence(env, sequence, nowSeconds) {
         }
         if (pending.eventId && pending.eventId !== event.event_id) return await finishRun(env, sequence.local_date, "failed", "unexpected_watering");
         pending.eventId = event.event_id;
-        if (event.planned_seconds !== CYCLE_SECONDS || ["START_FAILED", "STOP_FAILED"].includes(event.last_phase)) {
+        if (event.planned_seconds !== FIRMWARE_SECONDS || ["START_FAILED", "STOP_FAILED"].includes(event.last_phase)) {
           return await finishRun(env, sequence.local_date, "failed", "watering_failed");
         }
-        if (event.last_phase === "STOPPED" && event.result !== "PLANNED_COMPLETE" || event.last_phase === "VERIFIED" && event.result !== "OK") {
-          return await finishRun(env, sequence.local_date, "cancelled", "watering_interrupted");
+        if (["STOPPED", "VERIFIED"].includes(event.last_phase) && event.pump_off_confirmed) {
+          state.actualSeconds = event.actual_seconds;
+          if (event.actual_seconds > CYCLE_SECONDS + 2) {
+            return await finishRun(env, sequence.local_date, "failed", "watering_overrun");
+          }
+          if (!pending.stopRequestedAt || event.result !== "MANUAL_STOP" || event.actual_seconds < CYCLE_SECONDS - 2) {
+            return await finishRun(env, sequence.local_date, "cancelled", "watering_interrupted");
+          }
         }
-        if (event.last_phase === "VERIFIED" && event.verified_at && event.pump_on_confirmed && event.pump_off_confirmed && event.actual_seconds >= 59 && event.actual_seconds <= 75 && device.ts >= event.verified_at && !device.pump && ["monitoring", "locked"].includes(device.state)) {
+        if (event.last_phase === "VERIFIED" && event.verified_at && event.pump_on_confirmed &&
+            event.pump_off_confirmed &&
+            device.ts >= event.verified_at && !device.pump && ["monitoring", "locked"].includes(device.state)) {
           state.completed++;
-          state.actualSeconds += event.actual_seconds;
           state.pending = null;
           state.phase = "ready";
         }
@@ -285,13 +325,10 @@ async function advanceSequence(env, sequence, nowSeconds) {
       return await finishRun(env, sequence.local_date, "completed");
     }
     if (state.issued >= CYCLES) return await finishRun(env, sequence.local_date, "failed", "watering_unconfirmed");
+    if (device.daily >= device.max_daily) return await finishRun(env, sequence.local_date, "skipped", "daily_limit");
     if (device.auto_mode) {
       if (state.autoPaused || state.issued) return await finishRun(env, sequence.local_date, "cancelled", "manual_override");
       return await dispatch(env, sequence, state, device, "auto_off", nowSeconds);
-    }
-    if (device.daily >= device.max_daily) {
-      if (state.resetCount >= 2) return await finishRun(env, sequence.local_date, "failed", "counter_reset_limit");
-      return await dispatch(env, sequence, state, device, "reset_daily", nowSeconds);
     }
     return await dispatch(env, sequence, state, device, "water", nowSeconds);
   } finally {
